@@ -149,7 +149,7 @@ h1 { text-align: center; font-size: 26px; margin-bottom: 16px; color: #e94560; }
   <div id="connectPanel" class="panel">
     <div class="input-group">
       <label>服务器地址</label>
-      <input id="serverAddr" type="text" value="localhost:3000" placeholder="例如 192.168.1.100:3000">
+      <input id="serverAddr" type="text" value="" placeholder="留空则自动使用当前域名">
     </div>
     <div class="input-group">
       <label>你的昵称</label>
@@ -239,8 +239,12 @@ let canvas, ctx;
 
 // ========== 连接 ==========
 function getServerUrl() {
-  const addr = document.getElementById("serverAddr").value.trim() || "localhost:3000";
-  return `ws://${addr}`;
+  let addr = document.getElementById("serverAddr").value.trim();
+  if (!addr) {
+    addr = window.location.host || "localhost:3000";
+  }
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${protocol}//${addr}`;
 }
 
 function connect(url) {
