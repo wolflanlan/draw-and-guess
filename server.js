@@ -35,13 +35,15 @@ function createRoom() {
   const code = Math.random().toString(36).substring(2, 6).toUpperCase();
   rooms[code] = {
     code,
-    players: [],      // [{ws, id, name, score}]
+    players: [],      // [{ws, id, name, score, ready: false}]
     gameState: "waiting", // waiting | playing
     drawerIdx: 0,
     currentWord: "",
     roundNumber: 0,
     totalRounds: 5,
     roundTime: 60,
+    minPlayers: 2,
+    maxPlayers: 5,
     timerInterval: null,
     timeLeft: 0,
     usedWords: [],
@@ -102,9 +104,26 @@ const server = http.createServer((req, res) => {
 // ========== WebSocket ==========
 const wss = new WebSocketServer({ server });
 
+// 心跳保活：移动端浏览器会主动断开空闲 WebSocket，每30秒 ping 一次
+const heartbeatInterval = setInterval(() => {
+  wss.clients.forEach(ws => {
+    if (ws.isAlive === false) {
+      ws.terminate();
+      return;
+    }
+    ws.isAlive = false;
+    ws.ping();
+  });
+}, 30000);
+
+wss.on("close", () => clearInterval(heartbeatInterval));
+
 wss.on("connection", (ws) => {
   let playerRoom = null;
   let playerId = null;
+  ws.isAlive = true;
+
+  ws.on("pong", () => { ws.isAlive = true; });
 
   ws.on("message", (raw) => {
     let msg;
@@ -115,7 +134,7 @@ wss.on("connection", (ws) => {
       case "create_room": {
         const code = createRoom();
         playerId = "p_" + Math.random().toString(36).substring(2, 8);
-        const player = { ws, id: playerId, name: msg.playerName || "玩家", score: 0 };
+        const player = { ws, id: playerId, name: msg.playerName || "玩家", score: 0, ready: false };
         rooms[code].players.push(player);
         playerRoom = code;
         send(ws, { type: "room_created", roomCode: code, playerId, players: roomPlayerList(code) });
@@ -126,10 +145,10 @@ wss.on("connection", (ws) => {
         const room = getRoom(msg.roomCode);
         if (!room) { send(ws, { type: "error", text: "房间不存在" }); return; }
         if (room.gameState !== "waiting") { send(ws, { type: "error", text: "游戏已开始，无法加入" }); return; }
-        if (room.players.length >= 5) { send(ws, { type: "error", text: "房间已满（最多5人）" }); return; }
+        if (room.players.length >= room.maxPlayers) { send(ws, { type: "error", text: "房间已满（最多" + room.maxPlayers + "人）" }); return; }
 
         playerId = "p_" + Math.random().toString(36).substring(2, 8);
-        const player = { ws, id: playerId, name: msg.playerName || "玩家", score: 0 };
+        const player = { ws, id: playerId, name: msg.playerName || "玩家", score: 0, ready: false };
         room.players.push(player);
         playerRoom = msg.roomCode;
         send(ws, { type: "join_success", roomCode: msg.roomCode, playerId, players: roomPlayerList(msg.roomCode) });
@@ -140,7 +159,14 @@ wss.on("connection", (ws) => {
       case "start_game": {
         const room = getRoom(playerRoom);
         if (!room) return;
-        if (room.players.length < 2) { send(ws, { type: "error", text: "至少需要2名玩家" }); return; }
+        if (room.players.length < room.minPlayers) {
+          send(ws, { type: "error", text: "至少需要" + room.minPlayers + "名玩家" }); return;
+        }
+        // 检查是否所有人已准备
+        const allReady = room.players.every(p => p.ready);
+        if (!allReady) {
+          send(ws, { type: "error", text: "还有玩家未准备" }); return;
+        }
 
         room.totalRounds = msg.totalRounds || 5;
         room.roundTime = msg.roundTime || 60;
@@ -151,6 +177,35 @@ wss.on("connection", (ws) => {
         room.drawerIdx = Math.floor(Math.random() * room.players.length);
 
         startRound(room);
+        break;
+      }
+
+      case "toggle_ready": {
+        const room = getRoom(playerRoom);
+        if (!room || room.gameState !== "waiting") return;
+        const player = room.players.find(p => p.id === playerId);
+        if (!player) return;
+        player.ready = !player.ready;
+        broadcast(room, { type: "player_list", players: roomPlayerList(room.code) });
+        break;
+      }
+
+      case "set_room_config": {
+        const room = getRoom(playerRoom);
+        if (!room || room.gameState !== "waiting") return;
+        if (msg.minPlayers && msg.minPlayers >= 2 && msg.minPlayers <= room.maxPlayers) {
+          room.minPlayers = msg.minPlayers;
+        }
+        if (msg.totalRounds && msg.totalRounds >= 1 && msg.totalRounds <= 10) {
+          room.totalRounds = msg.totalRounds;
+        }
+        broadcast(room, {
+          type: "room_config",
+          minPlayers: room.minPlayers,
+          maxPlayers: room.maxPlayers,
+          totalRounds: room.totalRounds,
+          roundTime: room.roundTime
+        });
         break;
       }
 
@@ -233,7 +288,17 @@ wss.on("connection", (ws) => {
     if (playerRoom) {
       const room = getRoom(playerRoom);
       if (room) {
+        // 记录离开前是否是画图人
+        const wasDrawer = room.gameState === "playing" &&
+          room.players[room.drawerIdx]?.ws === ws;
+
+        // 清除该玩家的猜对记录
+        if (room.guessedThisRound && playerId) {
+          room.guessedThisRound.delete(playerId);
+        }
+
         room.players = room.players.filter(p => p.ws !== ws);
+
         if (room.players.length === 0) {
           clearInterval(room.timerInterval);
           delete rooms[playerRoom];
@@ -241,11 +306,18 @@ wss.on("connection", (ws) => {
           if (room.gameState === "playing") {
             // 调整 drawerIdx
             if (room.drawerIdx >= room.players.length) room.drawerIdx = 0;
-            // 如果画图人走了，结束本轮
-            const remainingIds = room.players.map(p => p.id);
-            const drawerId = room.players[room.drawerIdx]?.id;
-            // 检查当前画图人是否还在
             broadcast(room, { type: "player_list", players: roomPlayerList(playerRoom) });
+
+            // 如果画图人离开了，立即结束本轮
+            if (wasDrawer) {
+              broadcast(room, { type: "system_message", text: "画图人已离开，本轮结束" });
+              endRound(room);
+            }
+            // 如果只剩1人，结束游戏
+            else if (room.players.length < 2) {
+              broadcast(room, { type: "system_message", text: "玩家不足，游戏结束" });
+              gameOver(room);
+            }
           } else {
             broadcast(room, { type: "player_list", players: roomPlayerList(playerRoom) });
           }
@@ -258,7 +330,7 @@ wss.on("connection", (ws) => {
 function roomPlayerList(code) {
   const room = rooms[code];
   if (!room) return [];
-  return room.players.map(p => ({ id: p.id, name: p.name, score: p.score }));
+  return room.players.map(p => ({ id: p.id, name: p.name, score: p.score, ready: p.ready }));
 }
 
 // ========== 游戏流程 ==========

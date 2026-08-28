@@ -59,8 +59,14 @@ h1 { text-align: center; font-size: 26px; margin-bottom: 16px; color: #e94560; }
   font-size: 14px; display: flex; align-items: center; gap: 8px;
 }
 .player-card .dot {
-  width: 10px; height: 10px; border-radius: 50%; background: #27ae60;
+  width: 10px; height: 10px; border-radius: 50%; background: #e94560;
 }
+.player-card .dot.ready { background: #27ae60; }
+.player-card .ready-status { color: #888; font-size: 11px; margin-left: auto; }
+
+/* 准备按钮 */
+.btn-warning { background: #f5a623; color: #fff; }
+.btn-warning:hover { background: #d48f1a; }
 
 /* --- 游戏界面 --- */
 .game-header {
@@ -169,10 +175,26 @@ h1 { text-align: center; font-size: 26px; margin-bottom: 16px; color: #e94560; }
   <div id="waitPanel" class="panel hidden">
     <div style="display:flex;justify-content:space-between;align-items:center;">
       <div>房间号：<strong id="roomCodeDisplay" style="color:#f5c518;"></strong></div>
-      <button class="btn btn-primary btn-small" onclick="startGame()">开始游戏</button>
+      <div style="display:flex;gap:8px;">
+        <button class="btn btn-primary btn-small" onclick="startGame()" id="startGameBtn">开始游戏</button>
+        <button class="btn btn-secondary btn-small" onclick="leaveRoom()">离开房间</button>
+      </div>
     </div>
-    <p style="font-size:14px;">等待玩家加入...（<span id="playerCountDisplay">1</span>/5）</p>
+    <!-- 房间设置 -->
+    <div id="roomConfigPanel" style="background:#0f3460;border-radius:8px;padding:10px 14px;display:flex;gap:16px;align-items:center;flex-wrap:wrap;font-size:13px;">
+      <span style="color:#aaa;">设置：</span>
+      <label>人数 <select id="minPlayersSelect" onchange="updateRoomConfig()">
+        <option value="2">2人</option><option value="3">3人</option><option value="4">4人</option><option value="5">5人</option>
+      </select></label>
+      <label>轮数 <select id="totalRoundsSelect" onchange="updateRoomConfig()">
+        <option value="3">3轮</option><option value="5" selected>5轮</option><option value="7">7轮</option><option value="10">10轮</option>
+      </select></label>
+    </div>
+    <p style="font-size:14px;">等待玩家准备...（<span id="playerCountDisplay">1</span>/<span id="minPlayersDisplay">2</span>）</p>
     <div class="player-grid" id="waitPlayerList"></div>
+    <div style="text-align:center;margin-top:8px;">
+      <button class="btn btn-success" onclick="toggleReady()" id="readyBtn">准备</button>
+    </div>
   </div>
 
   <!-- ====== 游戏面板 ====== -->
@@ -237,6 +259,13 @@ let currentStroke = null;
 let isDrawing = false;
 let canvas, ctx;
 
+// 断线重连
+let reconnectAttempts = 0;
+const maxReconnectAttempts = 5;
+let reconnectTimer = null;
+let isReconnecting = false;
+let isReady = false;
+
 // ========== 连接 ==========
 function getServerUrl() {
   let addr = document.getElementById("serverAddr").value.trim();
@@ -251,17 +280,59 @@ function connect(url) {
   return new Promise((resolve, reject) => {
     ws = new WebSocket(url);
     ws.onopen = () => {
-      document.getElementById("connStatus").textContent = "已连接";
+      document.getElementById("connStatus").textContent = isReconnecting ? "已重连" : "已连接";
       document.getElementById("connStatus").className = "connection-status connected";
+      reconnectAttempts = 0;
+      isReconnecting = false;
+      // 重连后重新加入房间
+      if (roomCode && playerId) {
+        ws.send(JSON.stringify({ type: "join_room", roomCode, playerName: myName }));
+        addChat("system", "已重新连接到游戏");
+      }
       resolve();
     };
     ws.onerror = () => reject(new Error("连接失败"));
     ws.onclose = () => {
       document.getElementById("connStatus").textContent = "连接断开";
       document.getElementById("connStatus").className = "connection-status";
+      // 断线重连
+      if (roomCode && gameActive && reconnectAttempts < maxReconnectAttempts) {
+        if (!isReconnecting) {
+          isReconnecting = true;
+          reconnectAttempts = 0;
+        }
+        scheduleReconnect();
+      } else if (!gameActive && roomCode) {
+        // 等待阶段也尝试重连
+        if (!isReconnecting) {
+          isReconnecting = true;
+          reconnectAttempts = 0;
+        }
+        scheduleReconnect();
+      }
     };
     ws.onmessage = (e) => handleMessage(JSON.parse(e.data));
   });
+}
+
+function scheduleReconnect() {
+  reconnectAttempts++;
+  if (reconnectAttempts > maxReconnectAttempts) {
+    addChat("system", "重连失败，请刷新页面重新进入");
+    isReconnecting = false;
+    roomCode = "";
+    playerId = "";
+    gameActive = false;
+    return;
+  }
+  const delay = Math.min(1000 * Math.pow(2, reconnectAttempts - 1), 15000);
+  document.getElementById("connStatus").textContent = `重连中(${reconnectAttempts}/${maxReconnectAttempts})...`;
+  addChat("system", `连接断开，${Math.round(delay/1000)}秒后尝试重连(${reconnectAttempts}/${maxReconnectAttempts})`);
+  reconnectTimer = setTimeout(() => {
+    connect(getServerUrl()).catch(() => {
+      // connect 内部已处理重连调度
+    });
+  }, delay);
 }
 
 function createRoom() {
@@ -280,6 +351,18 @@ function joinRoom() {
   }).catch(() => alert("无法连接服务器，请确认服务器已启动"));
 }
 
+function toggleReady() {
+  isReady = !isReady;
+  document.getElementById("readyBtn").textContent = isReady ? "取消准备" : "准备";
+  document.getElementById("readyBtn").className = isReady ? "btn btn-warning" : "btn btn-success";
+  ws.send(JSON.stringify({ type: "toggle_ready" }));
+}
+
+function updateRoomConfig() {
+  const minPlayers = parseInt(document.getElementById("minPlayersSelect").value);
+  const totalRounds = parseInt(document.getElementById("totalRoundsSelect").value);
+  ws.send(JSON.stringify({ type: "set_room_config", minPlayers, totalRounds }));
+}
 function startGame() {
   ws.send(JSON.stringify({ type: "start_game", totalRounds: 5, roundTime: 60 }));
 }
@@ -304,6 +387,12 @@ function handleMessage(msg) {
 
     case "player_list":
       updateWaitList(msg.players);
+      break;
+
+    case "room_config":
+      document.getElementById("minPlayersSelect").value = msg.minPlayers;
+      document.getElementById("minPlayersDisplay").textContent = msg.minPlayers;
+      document.getElementById("totalRoundsSelect").value = msg.totalRounds;
       break;
 
     case "error":
@@ -389,6 +478,10 @@ function handleMessage(msg) {
       document.getElementById("guessInputRow").style.display = "none";
       showGameOver(msg);
       break;
+
+    case "system_message":
+      addChat("system", msg.text);
+      break;
   }
 }
 
@@ -403,8 +496,21 @@ function updateWaitList(players) {
   document.getElementById("playerCountDisplay").textContent = players.length;
   const container = document.getElementById("waitPlayerList");
   container.innerHTML = players.map(p =>
-    `<div class="player-card"><span class="dot"></span>${p.name}</div>`
+    `<div class="player-card">
+      <span class="dot ${p.ready ? 'ready' : ''}"></span>
+      ${p.name}
+      <span class="ready-status">${p.ready ? '✅' : '⏳'}</span>
+    </div>`
   ).join("");
+  
+  // 检查是否所有人都准备好了
+  const allReady = players.length > 0 && players.every(p => p.ready);
+  const minPlayers = parseInt(document.getElementById("minPlayersSelect").value);
+  const canStart = allReady && players.length >= minPlayers;
+  
+  const startBtn = document.getElementById("startGameBtn");
+  startBtn.disabled = !canStart;
+  startBtn.textContent = canStart ? "开始游戏" : "等待准备";
 }
 
 function updateTimer(s) {
@@ -457,6 +563,18 @@ function showGameOver(msg) {
 function backToLobby() {
   document.getElementById("gameOverModal").classList.remove("active");
   switchTo("waitPanel");
+}
+
+function leaveRoom() {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  isReconnecting = false;
+  reconnectAttempts = maxReconnectAttempts + 1; // 停止重连
+  roomCode = "";
+  playerId = "";
+  gameActive = false;
+  isReady = false;
+  if (ws) ws.close();
+  switchTo("connectPanel");
 }
 
 // ========== 画布 ==========
